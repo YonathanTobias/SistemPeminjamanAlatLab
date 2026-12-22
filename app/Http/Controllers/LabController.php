@@ -12,7 +12,9 @@ use App\Models\Ruangan;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Maatwebsite\Excel\Facades\Excel;
 use App\Exports\AsetLabExport;
@@ -70,17 +72,25 @@ class LabController extends Controller
         if ($search) {
             $keyword = trim($search);
 
-            $peminjamans = PeminjamanLab::with('details.alat')
-                ->where('kode_transaksi', 'like', '%' . $keyword . '%')
-                ->orWhere('nim_nip', 'like', '%' . $keyword . '%')
-                ->latest()
-                ->get();
+            if (strlen($keyword) < 4) {
+                session()->now('error', 'Masukkan minimal 4 karakter Kode Transaksi atau NIM/NIP untuk melacak status.');
+            } else {
+                $peminjamans = PeminjamanLab::with('details.alat')
+                    ->where(function ($q) use ($keyword) {
+                        $q->where('kode_transaksi', $keyword)
+                          ->orWhere('nim_nip', $keyword);
+                    })
+                    ->latest()
+                    ->get();
 
-            $peminjamanRuangans = PeminjamanRuangan::with('ruangan')
-                ->where('kode_transaksi', 'like', '%' . $keyword . '%')
-                ->orWhere('nim_nip', 'like', '%' . $keyword . '%')
-                ->latest()
-                ->get();
+                $peminjamanRuangans = PeminjamanRuangan::with('ruangan')
+                    ->where(function ($q) use ($keyword) {
+                        $q->where('kode_transaksi', $keyword)
+                          ->orWhere('nim_nip', $keyword);
+                    })
+                    ->latest()
+                    ->get();
+            }
         }
 
         return view('lab.lacak', compact('peminjamans', 'peminjamanRuangans', 'search', 'tab'));
@@ -137,22 +147,38 @@ class LabController extends Controller
                 return back()->with('error', 'Tidak ada alat laboratorium yang dipilih untuk dipinjam!');
             }
 
-            // 1. Validasi ketersediaan stok seluruh alat yang diminta
+            // 1. Agregasi item per alat_lab_id agar duplikasi baris tidak bisa mengakali validasi stok
+            $aggregatedItems = [];
             foreach ($items as $item) {
-                $alat = AlatLab::findOrFail($item['alat_lab_id']);
+                $alatId = (int) $item['alat_lab_id'];
                 $qty = (int) ($item['jumlah'] ?? $item['jumlah_pinjam'] ?? 1);
+                $aggregatedItems[$alatId] = ($aggregatedItems[$alatId] ?? 0) + $qty;
+            }
+
+            // 2. Kunci baris alat di dalam transaksi database untuk mencegah race condition
+            $lockedAlats = AlatLab::whereIn('id', array_keys($aggregatedItems))
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
+
+            foreach ($aggregatedItems as $alatId => $qty) {
+                $alat = $lockedAlats->get($alatId);
+                if (!$alat) {
+                    abort(404);
+                }
                 if ($qty > $alat->stok_tersedia) {
                     return back()->with('error', "Stok alat '{$alat->nama_alat}' tidak mencukupi! (Tersedia: {$alat->stok_tersedia}, Diminta: {$qty})");
                 }
             }
 
-            // 2. Generate kode transaksi unik sesuai Prodi: KEP-YYYYMMDD-XXX / FAR-YYYYMMDD-XXX / MIK-YYYYMMDD-XXX
+            // 3. Generate kode transaksi unik & aman dari tabrakan konkurensi
             $pengaturan = PengaturanLab::getPengaturan();
             $prefix = $pengaturan->prodi_prefix ?? 'LAB';
-            $countToday = PeminjamanLab::whereDate('created_at', Carbon::today())->count() + 1;
-            $kodeTransaksi = $prefix . '-' . date('Ymd') . '-' . str_pad($countToday, 3, '0', STR_PAD_LEFT);
+            do {
+                $kodeTransaksi = $prefix . '-' . date('Ymd') . '-' . Str::upper(Str::random(6));
+            } while (PeminjamanLab::where('kode_transaksi', $kodeTransaksi)->exists());
 
-            // 3. Buat header peminjaman
+            // 4. Buat header peminjaman
             $peminjaman = PeminjamanLab::create([
                 'kode_transaksi'      => $kodeTransaksi,
                 'nama_peminjam'       => $request->nama_peminjam,
@@ -164,12 +190,11 @@ class LabController extends Controller
                 'status'              => 'Menunggu',
             ]);
 
-            // 4. Buat rincian detail alat yang dipinjam
-            foreach ($items as $item) {
-                $qty = (int) ($item['jumlah'] ?? $item['jumlah_pinjam'] ?? 1);
+            // 5. Buat rincian detail alat yang dipinjam (sudah teragregasi)
+            foreach ($aggregatedItems as $alatId => $qty) {
                 PeminjamanLabDetail::create([
                     'peminjaman_lab_id' => $peminjaman->id,
-                    'alat_lab_id'       => $item['alat_lab_id'],
+                    'alat_lab_id'       => $alatId,
                     'jumlah_pinjam'     => $qty,
                 ]);
             }
@@ -235,8 +260,17 @@ class LabController extends Controller
             'gambar'     => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
         ]);
 
-        $selisih = $request->stok_total - $alat->stok_total;
-        $stokTersediaBaru = max(0, $alat->stok_tersedia + $selisih);
+        $sedangDipinjam = PeminjamanLabDetail::where('alat_lab_id', $alat->id)
+            ->whereHas('peminjaman', function ($q) {
+                $q->where('status', 'Disetujui');
+            })
+            ->sum('jumlah_pinjam');
+
+        if ($request->stok_total < $sedangDipinjam) {
+            return back()->with('error', "Stok total tidak boleh kurang dari jumlah yang sedang dipinjam ({$sedangDipinjam} unit).");
+        }
+
+        $stokTersediaBaru = max(0, $request->stok_total - $sedangDipinjam);
 
         $data = [
             'kode_alat'     => $request->kode_alat,
@@ -248,6 +282,9 @@ class LabController extends Controller
         ];
 
         if ($request->hasFile('gambar')) {
+            if ($alat->gambar && File::exists(public_path($alat->gambar))) {
+                File::delete(public_path($alat->gambar));
+            }
             $file = $request->file('gambar');
             $fileName = 'alat-' . time() . '-' . uniqid() . '.' . $file->getClientOriginalExtension();
             $file->move(public_path('images/alat'), $fileName);
@@ -277,12 +314,16 @@ class LabController extends Controller
                 return redirect()->back()->with('info', 'Tidak ada perubahan status.');
             }
 
-            // Jika status baru adalah Disetujui (dan sebelumnya belum disetujui), cek kecukupan stok
+            // Jika status baru adalah Disetujui (dan sebelumnya belum disetujui), kunci baris alat & cek kecukupan stok
             if ($statusBaru === 'Disetujui' && $statusLama !== 'Disetujui') {
+                $alatIds = $peminjaman->details->pluck('alat_lab_id')->filter()->unique()->values()->all();
+                $lockedAlats = AlatLab::whereIn('id', $alatIds)->lockForUpdate()->get()->keyBy('id');
+
                 foreach ($peminjaman->details as $detail) {
-                    if (!$detail->alat || $detail->alat->stok_tersedia < $detail->jumlah_pinjam) {
-                        $namaAlat = $detail->alat->nama_alat ?? 'Alat';
-                        $tersedia = $detail->alat->stok_tersedia ?? 0;
+                    $alat = $lockedAlats->get($detail->alat_lab_id);
+                    if (!$alat || $alat->stok_tersedia < $detail->jumlah_pinjam) {
+                        $namaAlat = $alat->nama_alat ?? 'Alat';
+                        $tersedia = $alat->stok_tersedia ?? 0;
                         return redirect()->back()->with('error', "Stok alat {$namaAlat} tidak mencukupi! (Tersedia: {$tersedia}, Diminta: {$detail->jumlah_pinjam})");
                     }
                 }
@@ -313,6 +354,9 @@ class LabController extends Controller
     public function destroyAlat($id)
     {
         $alat = AlatLab::findOrFail($id);
+        if ($alat->gambar && File::exists(public_path($alat->gambar))) {
+            File::delete(public_path($alat->gambar));
+        }
         $alat->delete();
 
         return back()->with('success', 'Data alat lab berhasil dihapus!');
@@ -418,8 +462,10 @@ class LabController extends Controller
         $query = AlatLab::query();
 
         if ($request->filled('search')) {
-            $query->where('nama_alat', 'like', '%' . $request->search . '%')
+            $query->where(function ($q) use ($request) {
+                $q->where('nama_alat', 'like', '%' . $request->search . '%')
                   ->orWhere('kode_alat', 'like', '%' . $request->search . '%');
+            });
         }
 
         if ($request->filled('kategori')) {
@@ -675,18 +721,18 @@ class LabController extends Controller
 
                 fputcsv($file, [
                     $idx + 1,
-                    $p->kode_transaksi ?? ('TRX-' . $p->id),
-                    $p->nama_peminjam,
-                    $p->nim_nip,
-                    $p->prodi,
-                    $p->keperluan,
-                    implode('; ', $alatItems),
+                    $this->sanitizeCsvValue($p->kode_transaksi ?? ('TRX-' . $p->id)),
+                    $this->sanitizeCsvValue($p->nama_peminjam),
+                    $this->sanitizeCsvValue($p->nim_nip),
+                    $this->sanitizeCsvValue($p->prodi),
+                    $this->sanitizeCsvValue($p->keperluan),
+                    $this->sanitizeCsvValue(implode('; ', $alatItems)),
                     $p->details->sum('jumlah_pinjam'),
                     $p->tgl_pinjam ? Carbon::parse($p->tgl_pinjam)->format('d/m/Y') : '-',
                     $p->tgl_kembali_rencana ? Carbon::parse($p->tgl_kembali_rencana)->format('d/m/Y') : '-',
                     $p->tgl_kembali_realisasi ? Carbon::parse($p->tgl_kembali_realisasi)->format('d/m/Y') : '-',
-                    $p->status,
-                    $p->catatan ?? '-'
+                    $this->sanitizeCsvValue($p->status),
+                    $this->sanitizeCsvValue($p->catatan ?? '-')
                 ]);
             }
 
@@ -694,6 +740,18 @@ class LabController extends Controller
         };
 
         return response()->stream($callback, 200, $headers);
+    }
+
+    /**
+     * Cegah CSV Formula Injection saat file dibuka di Excel/Spreadsheet.
+     */
+    private function sanitizeCsvValue($value): string
+    {
+        $str = (string) ($value ?? '');
+        if ($str !== '' && preg_match('/^[=+\-@\t\r]/', $str)) {
+            return "'" . $str;
+        }
+        return $str;
     }
 
     public function cetakLaporanPdf(Request $request)
@@ -782,8 +840,11 @@ class LabController extends Controller
             $data['kota_dokumen'] = $request->kota_dokumen;
         }
 
-        // Handle upload logo baru jika ada
+        // Handle upload logo baru jika ada & hapus logo kustom lama
         if ($request->hasFile('logo')) {
+            if ($pengaturan->logo_path && $pengaturan->logo_path !== 'images/logo-stikes.png' && File::exists(public_path($pengaturan->logo_path))) {
+                File::delete(public_path($pengaturan->logo_path));
+            }
             $file = $request->file('logo');
             $fileName = 'logo-stikes-' . time() . '.' . $file->getClientOriginalExtension();
             $file->move(public_path('images'), $fileName);
@@ -798,6 +859,7 @@ class LabController extends Controller
     // Admin: Halaman Kelola Pengguna / User Management
     public function adminUsers(Request $request)
     {
+        abort_unless(auth()->user()?->isAdminIt(), 403, 'Akses ditolak. Halaman ini khusus Administrator IT.');
         $query = User::query();
 
         if ($request->filled('search')) {
@@ -825,6 +887,7 @@ class LabController extends Controller
     // Admin: Tambah User Baru
     public function storeUser(Request $request)
     {
+        abort_unless(auth()->user()?->isAdminIt(), 403, 'Akses ditolak. Halaman ini khusus Administrator IT.');
         $request->validate([
             'name'     => 'required|string|max:255',
             'email'    => 'required|string|email|max:255|unique:users,email',
@@ -845,6 +908,7 @@ class LabController extends Controller
     // Admin: Update User
     public function updateUser(Request $request, $id)
     {
+        abort_unless(auth()->user()?->isAdminIt(), 403, 'Akses ditolak. Halaman ini khusus Administrator IT.');
         $user = User::findOrFail($id);
 
         $request->validate([
@@ -872,6 +936,7 @@ class LabController extends Controller
     // Admin: Hapus User
     public function destroyUser($id)
     {
+        abort_unless(auth()->user()?->isAdminIt(), 403, 'Akses ditolak. Halaman ini khusus Administrator IT.');
         $user = User::findOrFail($id);
 
         // Proteksi: Tidak boleh menghapus akun yang sedang login

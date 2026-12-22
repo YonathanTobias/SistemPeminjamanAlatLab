@@ -6,6 +6,8 @@ use App\Models\Ruangan;
 use App\Models\PeminjamanRuangan;
 use App\Models\PengaturanLab;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Carbon\Carbon;
 use Barryvdh\DomPDF\Facade\Pdf;
 
@@ -53,42 +55,49 @@ class RuanganController extends Controller
             'nim_nip.regex'       => 'NIM/NIP hanya boleh berisi huruf, angka, garis miring, atau tanda hubung.',
         ]);
 
-        // Cek bentrok jadwal ruangan yang sudah Disetujui atau masih Menunggu
-        $bentrok = PeminjamanRuangan::where('ruangan_id', $request->ruangan_id)
-            ->where('tgl_pinjam', $request->tgl_pinjam)
-            ->whereIn('status', ['Menunggu', 'Disetujui'])
-            ->where(function ($query) use ($request) {
-                $query->whereBetween('jam_mulai', [$request->jam_mulai, $request->jam_selesai])
-                    ->orWhereBetween('jam_selesai', [$request->jam_mulai, $request->jam_selesai])
-                    ->orWhere(function ($q) use ($request) {
-                        $q->where('jam_mulai', '<=', $request->jam_mulai)
-                          ->where('jam_selesai', '>=', $request->jam_selesai);
-                    });
-            })
-            ->exists();
+        return DB::transaction(function () use ($request) {
+            // Kunci baris ruangan untuk mencegah double-booking pada request bersamaan
+            Ruangan::where('id', $request->ruangan_id)->lockForUpdate()->firstOrFail();
 
-        if ($bentrok) {
-            return back()->with('error', 'Maaf, ruangan pada tanggal dan jam tersebut sudah diajukan/digunakan peminjam lain. Silakan pilih waktu lain.')->withInput();
-        }
+            // Cek bentrok jadwal ruangan yang sudah Disetujui atau masih Menunggu
+            $bentrok = PeminjamanRuangan::where('ruangan_id', $request->ruangan_id)
+                ->where('tgl_pinjam', $request->tgl_pinjam)
+                ->whereIn('status', ['Menunggu', 'Disetujui'])
+                ->where(function ($query) use ($request) {
+                    $query->whereBetween('jam_mulai', [$request->jam_mulai, $request->jam_selesai])
+                        ->orWhereBetween('jam_selesai', [$request->jam_mulai, $request->jam_selesai])
+                        ->orWhere(function ($q) use ($request) {
+                            $q->where('jam_mulai', '<=', $request->jam_mulai)
+                              ->where('jam_selesai', '>=', $request->jam_selesai);
+                        });
+                })
+                ->exists();
 
-        $kodeTransaksi = 'RNG-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -4));
+            if ($bentrok) {
+                return back()->with('error', 'Maaf, ruangan pada tanggal dan jam tersebut sudah diajukan/digunakan peminjam lain. Silakan pilih waktu lain.')->withInput();
+            }
 
-        PeminjamanRuangan::create([
-            'kode_transaksi' => $kodeTransaksi,
-            'ruangan_id' => $request->ruangan_id,
-            'nama_peminjam' => $request->nama_peminjam,
-            'nim_nip' => $request->nim_nip,
-            'prodi' => $request->prodi,
-            'keperluan' => $request->keperluan,
-            'tgl_pinjam' => $request->tgl_pinjam,
-            'jam_mulai' => $request->jam_mulai,
-            'jam_selesai' => $request->jam_selesai,
-            'status' => 'Menunggu',
-            'catatan' => $request->catatan,
-        ]);
+            do {
+                $kodeTransaksi = 'RNG-' . date('Ymd') . '-' . Str::upper(Str::random(6));
+            } while (PeminjamanRuangan::where('kode_transaksi', $kodeTransaksi)->exists());
 
-        return redirect()->route('lab.lacak', ['q' => $kodeTransaksi, 'tab' => 'ruangan'])
-            ->with('success', 'Pengajuan peminjaman ruangan berhasil dikirim dengan Kode: ' . $kodeTransaksi . '. Anda dapat langsung melacak statusnya di sini.');
+            PeminjamanRuangan::create([
+                'kode_transaksi' => $kodeTransaksi,
+                'ruangan_id' => $request->ruangan_id,
+                'nama_peminjam' => $request->nama_peminjam,
+                'nim_nip' => $request->nim_nip,
+                'prodi' => $request->prodi,
+                'keperluan' => $request->keperluan,
+                'tgl_pinjam' => $request->tgl_pinjam,
+                'jam_mulai' => $request->jam_mulai,
+                'jam_selesai' => $request->jam_selesai,
+                'status' => 'Menunggu',
+                'catatan' => $request->catatan,
+            ]);
+
+            return redirect()->route('lab.lacak', ['q' => $kodeTransaksi, 'tab' => 'ruangan'])
+                ->with('success', 'Pengajuan peminjaman ruangan berhasil dikirim dengan Kode: ' . $kodeTransaksi . '. Anda dapat langsung melacak statusnya di sini.');
+        });
     }
 
     // Admin: Kelola Master Data Ruangan
@@ -102,7 +111,7 @@ class RuanganController extends Controller
 
     public function storeRuangan(Request $request)
     {
-        $request->validate([
+        $validated = $request->validate([
             'kode_ruangan' => 'required|string|unique:ruangans,kode_ruangan|max:50',
             'nama_ruangan' => 'required|string|max:255',
             'lokasi' => 'nullable|string|max:255',
@@ -111,7 +120,7 @@ class RuanganController extends Controller
             'status' => 'required|in:Tersedia,Perbaikan,Tidak Aktif',
         ]);
 
-        Ruangan::create($request->all());
+        Ruangan::create($validated);
 
         return redirect()->route('admin.ruangan.index')->with('success', 'Data ruangan berhasil ditambahkan.');
     }
@@ -120,7 +129,7 @@ class RuanganController extends Controller
     {
         $ruangan = Ruangan::findOrFail($id);
 
-        $request->validate([
+        $validated = $request->validate([
             'kode_ruangan' => 'required|string|max:50|unique:ruangans,kode_ruangan,' . $id,
             'nama_ruangan' => 'required|string|max:255',
             'lokasi' => 'nullable|string|max:255',
@@ -129,7 +138,7 @@ class RuanganController extends Controller
             'status' => 'required|in:Tersedia,Perbaikan,Tidak Aktif',
         ]);
 
-        $ruangan->update($request->all());
+        $ruangan->update($validated);
 
         return redirect()->route('admin.ruangan.index')->with('success', 'Data ruangan berhasil diperbarui.');
     }
@@ -182,7 +191,7 @@ class RuanganController extends Controller
         }
 
         $peminjamans = $query->latest()->paginate(15)->withQueryString();
-        $pengaturan = PengaturanLab::first();
+        $pengaturan = PengaturanLab::getPengaturan();
 
         return view('admin.ruangan.peminjaman', compact('peminjamans', 'pengaturan', 'yearsList', 'tahunDipilih'));
     }

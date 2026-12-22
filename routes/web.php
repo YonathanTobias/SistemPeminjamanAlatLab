@@ -4,25 +4,20 @@ use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Auth;
 use App\Http\Controllers\LabController;
 use App\Http\Controllers\RuanganController;
-use App\Http\Controllers\Auth\RegisterController;
 
 // Halaman Katalog Alat Lab (Publik)
 Route::get('/', [LabController::class, 'indexPublik'])->name('lab.katalog');
 Route::post('/lab/pinjam', [LabController::class, 'storePeminjamanPublik'])->middleware('throttle:10,1')->name('lab.pinjam.store');
-Route::get('/lacak', [LabController::class, 'lacakPeminjaman'])->name('lab.lacak');
+Route::get('/lacak', [LabController::class, 'lacakPeminjaman'])->middleware('throttle:30,1')->name('lab.lacak');
 
 // Halaman Peminjaman Ruangan (Publik)
 Route::get('/ruangan', [RuanganController::class, 'indexPublik'])->name('lab.ruangan');
 Route::post('/ruangan/pinjam', [RuanganController::class, 'storeBookingPublik'])->middleware('throttle:10,1')->name('lab.ruangan.store');
 
-// Auth (Register publik ditutup)
+// Auth (Register publik ditutup; akun baru dibuat oleh Admin IT via Kelola Pengguna)
 Auth::routes([
     'register' => false,
 ]);
-
-// URL Rahasia Registrasi Laboran Baru (/sugar)
-Route::get('/sugar', [RegisterController::class, 'showRegistrationForm'])->name('register');
-Route::post('/sugar', [RegisterController::class, 'register']);
 
 // Route Dashboard Admin Laboratorium (Harus Login)
 Route::middleware(['auth'])->prefix('admin')->group(function () {
@@ -75,10 +70,12 @@ Route::middleware(['auth'])->prefix('admin')->group(function () {
     Route::get('/pengaturan', [LabController::class, 'adminPengaturan'])->name('admin.pengaturan.index');
     Route::post('/pengaturan', [LabController::class, 'updatePengaturan'])->name('admin.pengaturan.update');
 
-    // 6. Halaman Kelola Pengguna / User Management (Admin IT)
-    Route::get('/users', [LabController::class, 'adminUsers'])->name('admin.users.index');
-    Route::post('/users', [LabController::class, 'storeUser'])->name('admin.users.store');
-    Route::put('/users/{id}', [LabController::class, 'updateUser'])->name('admin.users.update');
-    Route::delete('/users/{id}', [LabController::class, 'destroyUser'])->name('admin.users.destroy');
+    // 6. Halaman Kelola Pengguna / User Management (Khusus Admin IT)
+    Route::middleware(['admin_it'])->group(function () {
+        Route::get('/users', [LabController::class, 'adminUsers'])->name('admin.users.index');
+        Route::post('/users', [LabController::class, 'storeUser'])->name('admin.users.store');
+        Route::put('/users/{id}', [LabController::class, 'updateUser'])->name('admin.users.update');
+        Route::delete('/users/{id}', [LabController::class, 'destroyUser'])->name('admin.users.destroy');
+    });
 
 });
